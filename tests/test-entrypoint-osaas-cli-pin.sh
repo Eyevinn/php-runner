@@ -48,6 +48,17 @@ else
   fail "entrypoint does not run /usr/local/bin/osc"
 fi
 
+# Test 6: the install RUN removes the npm cache in the same layer; a cached
+# tarball under /root/.npm/_cacache fails the maker secret scan
+for df in Dockerfile*; do
+  run=$(sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$df" | grep '^RUN .*npm install --global')
+  if echo "$run" | grep -q 'npm cache clean --force' && echo "$run" | grep -q 'rm -rf /root/\.npm'; then
+    pass "$df install RUN removes the npm cache"
+  else
+    fail "$df install RUN does not remove the npm cache"
+  fi
+done
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 if [ $FAIL -gt 0 ]; then
