@@ -6,7 +6,7 @@
 # "END config-load" markers).
 #
 # The real block is extracted from the entrypoint and run under `set -e`
-# (as in the entrypoint) with stub `npx`, `timeout`, `sleep`, `node` and
+# (as in the entrypoint) with stub `osc`, `timeout`, `sleep`, `node` and
 # `exec` so nothing is re-implemented in the test. Contract:
 #   - timeout (124), non-zero exit, or non-empty stdout without valid
 #     `export` lines  -> [CONFIG] ERROR + loading-server failed state
@@ -35,10 +35,12 @@ fi
 SB=$(mktemp -d)
 export SB
 mkdir -p "$SB/bin"
-printf '%s\n' "$block" > "$SB/block.sh"
+# The entrypoint calls the CLI by absolute path; point it at the stub.
+printf '%s\n' "$block" | sed "s#/usr/local/bin/osc#$SB/bin/osc#g" > "$SB/block.sh"
+grep -q "$SB/bin/osc" "$SB/block.sh" || { echo "FAIL: CLI call not found in config-load block"; exit 1; }
 
-# npx stub: n-th call reads call<n>.exit / call<n>.out / call<n>.err
-cat > "$SB/bin/npx" <<'EOF'
+# CLI stub: n-th call reads call<n>.exit / call<n>.out / call<n>.err
+cat > "$SB/bin/osc" <<'EOF'
 #!/bin/bash
 n=$(cat "$SB/count" 2>/dev/null || echo 0)
 n=$((n + 1))
@@ -230,6 +232,18 @@ if [ "$CODE" -eq 0 ] && echo "$OUT" | grep -q 'FOO=bar' && echo "$OUT" | grep -q
 else
   fail "success with secret (code=$CODE)"; echo "$OUT"
 fi
+
+# 15. CLI killed by SIGTERM at the timeout: timeout reason, same attempts, failed state
+reset; for i in 1 2 3; do echo 143 > "$SB/call$i.exit"; done
+run
+expect_failed_state "SIGTERM status 143"
+[ "$CALLS" -eq 3 ] && pass "SIGTERM 143: 3 attempts" || fail "SIGTERM 143: attempts=$CALLS"
+echo "$OUT" | grep -q 'timed out after 60s' && pass "SIGTERM 143: timeout reason" || fail "SIGTERM 143: reason missing"
+reset; for i in 1 2 3; do echo 1 > "$SB/call$i.exit"; echo "npm error signal SIGTERM" > "$SB/call$i.err"; done
+run
+expect_failed_state "npm SIGTERM message"
+[ "$CALLS" -eq 3 ] && pass "npm SIGTERM message: 3 attempts" || fail "npm SIGTERM message: attempts=$CALLS"
+echo "$OUT" | grep -q 'timed out after 60s' && pass "npm SIGTERM message: timeout reason" || fail "npm SIGTERM message: reason missing"
 
 # 10. entrypoint documents the set -e / command substitution trap
 if grep -q 'set -e' "$ENTRYPOINT" && echo "$block" | grep -q 'x=\$(cmd)'; then

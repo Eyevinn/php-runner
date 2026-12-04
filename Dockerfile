@@ -13,14 +13,14 @@ RUN apt-get update \
     || { echo "libbrotli1 below 1.1.0-2+deb13u1 (CVE-2026-111497)"; exit 1; } \
   && rm -rf /var/lib/apt/lists/*
 
-# Node.js 24 from NodeSource (npm/npx included): runs the loading server and
-# `npx @osaas/cli web config-to-env`. Pinned to the 24.x line (not setup_lts.x);
+# Node.js 24 from NodeSource (npm included): runs the loading server and the
+# installed @osaas/cli (`osc web config-to-env`). Pinned to the 24.x line (not setup_lts.x);
 # the build fails below the fixed release 24.22.1 (CVE-2026-111497).
 RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
   && apt-get install -y nodejs \
   && node -e 'const [M,m,p]=process.versions.node.split(".").map(Number); if (M!==24||m<22||(m===22&&p<1)) { console.error("Node "+process.versions.node+" is below 24.22.1 (CVE-2026-111497)"); process.exit(1) }' \
   && node --version \
-  && npx --version \
+  && npm --version \
   && rm -rf /var/lib/apt/lists/*
 
 # Composer, copied from the official Composer image (multi-stage, not installed via curl|php).
@@ -99,9 +99,13 @@ COPY scripts/docker-entrypoint.sh ./
 RUN chmod +x /runner/docker-entrypoint.sh
 
 VOLUME /usercontent
-# Version of @osaas/cli that docker-entrypoint.sh runs via npx. This is the
-# single place the version is pinned; bump it here.
+# Version of @osaas/cli that is installed into the image below and run by
+# docker-entrypoint.sh. This is the single place the version is pinned; bump it
+# here. Installing at build time keeps the config load off the npm registry,
+# which a container start would otherwise hit with a cold cache every time.
 ENV OSAAS_CLI_VERSION=4.35.0
+RUN npm install --global --prefix /usr/local --omit=dev --no-audit --no-fund "@osaas/cli@${OSAAS_CLI_VERSION}" \
+  && test -x /usr/local/bin/osc
 ENV PORT=8080
 EXPOSE 8080
 ENTRYPOINT ["/runner/docker-entrypoint.sh"]

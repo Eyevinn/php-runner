@@ -1,56 +1,51 @@
 #!/usr/bin/env bash
 # tests/test-entrypoint-osaas-cli-pin.sh
 #
-# The @osaas/cli version used by the entrypoint is pinned once, in the
-# Dockerfile (ENV OSAAS_CLI_VERSION), and read by scripts/docker-entrypoint.sh.
+# The @osaas/cli version is pinned once per Dockerfile (ENV OSAAS_CLI_VERSION),
+# the CLI is installed into the image from that variable at build time, and
+# scripts/docker-entrypoint.sh runs the installed binary: no npx, no registry
+# access at container start.
 
 ENTRYPOINT="scripts/docker-entrypoint.sh"
-DOCKERFILE="Dockerfile"
 PASS=0
 FAIL=0
 
 pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
 fail() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
 
-# Test 1: no unpinned @osaas/cli reference remains
+# Test 1: no unpinned @osaas/cli@latest reference remains
 if grep -rn '@osaas/cli@latest' scripts Dockerfile* >/dev/null; then
   fail "an unpinned @osaas/cli@latest reference remains"
 else
   pass "no @osaas/cli@latest reference in scripts or Dockerfile"
 fi
 
-# Test 2: the version is defined exactly once, as an exact x.y.z
-if [ "$(grep -cE '^ENV OSAAS_CLI_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$DOCKERFILE")" -eq 1 ]; then
-  pass "Dockerfile pins OSAAS_CLI_VERSION to an exact version once"
+# Test 2: no npx call and no @latest in the entrypoint or any Dockerfile
+if grep -n 'npx\|@latest' "$ENTRYPOINT" Dockerfile* | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' | grep -q .; then
+  fail "npx or @latest still referenced in entrypoint/Dockerfile"
 else
-  fail "Dockerfile does not pin OSAAS_CLI_VERSION exactly once"
+  pass "no npx and no @latest in entrypoint/Dockerfile"
 fi
 
-# Test 3: every npx call of @osaas/cli uses the variable
-total=$(grep -c 'npx.*@osaas/cli@' "$ENTRYPOINT")
-using=$(grep -c 'npx.*@osaas/cli@\${OSAAS_CLI_VERSION:?' "$ENTRYPOINT")
-if [ "$total" -ge 1 ] && [ "$total" -eq "$using" ]; then
-  pass "every npx @osaas/cli call uses OSAAS_CLI_VERSION"
-else
-  fail "npx calls: $total, using OSAAS_CLI_VERSION: $using"
-fi
+# Tests 3-4: each Dockerfile pins an exact version once and installs from it
+for df in Dockerfile*; do
+  if [ "$(grep -cE '^ENV OSAAS_CLI_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$df")" -eq 1 ]; then
+    pass "$df pins OSAAS_CLI_VERSION to an exact version once"
+  else
+    fail "$df does not pin OSAAS_CLI_VERSION exactly once"
+  fi
+  if grep -q 'npm install --global.*"@osaas/cli@${OSAAS_CLI_VERSION}"' "$df"; then
+    pass "$df installs the CLI from \${OSAAS_CLI_VERSION}"
+  else
+    fail "$df does not install the CLI from \${OSAAS_CLI_VERSION}"
+  fi
+done
 
-# Tests 4 and 5 (behaviour): run the expansion used in the entrypoint
-expr=$(grep -o '"@osaas/cli@\${OSAAS_CLI_VERSION:?[^}]*}"' "$ENTRYPOINT" | head -1)
-if [ -n "$expr" ]; then
-  if (unset OSAAS_CLI_VERSION; eval "echo $expr") >/dev/null 2>&1; then
-    fail "unset OSAAS_CLI_VERSION did not fail"
-  else
-    pass "unset OSAAS_CLI_VERSION fails"
-  fi
-  got=$(OSAAS_CLI_VERSION=1.2.3 bash -c "echo $expr")
-  if [ "$got" = "@osaas/cli@1.2.3" ]; then
-    pass "pinned version is the one passed to npx"
-  else
-    fail "unexpected package spec: $got"
-  fi
+# Test 5: the entrypoint calls the installed binary by absolute path
+if grep -q '/usr/local/bin/osc web config-to-env' "$ENTRYPOINT"; then
+  pass "entrypoint runs /usr/local/bin/osc"
 else
-  fail "could not extract the version expansion from the entrypoint"
+  fail "entrypoint does not run /usr/local/bin/osc"
 fi
 
 echo ""
