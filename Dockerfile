@@ -1,6 +1,6 @@
 FROM composer:2 AS composer-stage
 
-FROM php:8.3.36-apache
+FROM php:8.3.37-apache
 
 # System packages:
 # - bash, git, curl, jq: entrypoint scripting + commit metadata
