@@ -14,7 +14,8 @@
 #     script never reaches the docroot/build phase
 #   - auth failures print the refresh-app-config hint and are not retried
 #   - not-found failures are not retried
-#   - transient failures are retried (3 attempts) and can then succeed
+#   - transient failures are retried (7 attempts, waits 5/10/20/40/60, 240 s
+#     cap) and can then succeed
 #   - empty store (exit 0, empty stdout) is NOT a failure
 #   - valid exports are eval'ed
 #   - no CONFIG_SVC / no OSC_ACCESS_TOKEN -> block is skipped
@@ -57,10 +58,17 @@ cat > "$SB/bin/timeout" <<'EOF'
 shift
 exec "$@"
 EOF
+# Fake clock shared by the `date` and `sleep` stubs: sleep advances it.
 cat > "$SB/bin/sleep" <<'EOF'
 #!/bin/bash
 echo "$@" >> "$SB/sleeps"
+echo $(( $(cat "$SB/clock") + $1 )) > "$SB/clock"
 exit 0
+EOF
+cat > "$SB/bin/date" <<'EOF'
+#!/bin/bash
+if [ "$1" = "+%s" ]; then cat "$SB/clock"; exit 0; fi
+exec /bin/date "$@"
 EOF
 cat > "$SB/bin/node" <<'EOF'
 #!/bin/bash
@@ -87,12 +95,15 @@ kill $LOADING_PID 2>/dev/null || true
 EOF
 
 # run_case <name> ; env CONFIG_SVC / OSC_ACCESS_TOKEN come from caller
-reset() { rm -f "$SB"/call* "$SB/count" "$SB/sleeps"; }
+reset() { rm -f "$SB"/call* "$SB/count" "$SB/sleeps"; echo 1000000 > "$SB/clock"; }
 run() {
   OUT=$(CONFIG_SVC="${CONFIG_SVC-mystore}" OSC_ACCESS_TOKEN="${OSC_ACCESS_TOKEN-tok}" \
     bash "$SB/harness.sh" 2>&1)
   CODE=$?
   CALLS=$(cat "$SB/count" 2>/dev/null || echo 0)
+  SLEEPS=""
+  [ -f "$SB/sleeps" ] && SLEEPS=$(tr '\n' ' ' < "$SB/sleeps" | sed 's/ $//')
+  ELAPSED=$(( $(cat "$SB/clock") - 1000000 ))
 }
 expect_failed_state() {
   local name="$1"
@@ -104,25 +115,25 @@ expect_failed_state() {
   fi
 }
 
-# 1. non-zero exit, transient: retried 3 times then failed state
-reset; echo 1 > "$SB/call1.exit"; echo 1 > "$SB/call2.exit"; echo 1 > "$SB/call3.exit"
-echo "connection reset" > "$SB/call1.err"; echo "connection reset" > "$SB/call2.err"; echo "connection reset" > "$SB/call3.err"
+# 1. non-zero exit, transient: retried 7 times (A4 window) then failed state
+reset; for i in 1 2 3 4 5 6 7; do echo 1 > "$SB/call$i.exit"; echo "connection reset" > "$SB/call$i.err"; done
 run
 expect_failed_state "non-zero exit"
-[ "$CALLS" -eq 3 ] && pass "non-zero exit: 3 attempts" || fail "non-zero exit: expected 3 attempts, got $CALLS"
-[ "$(wc -l < "$SB/sleeps")" -eq 2 ] && pass "non-zero exit: 3s backoff between attempts" || fail "backoff sleeps wrong"
+[ "$CALLS" -eq 7 ] && pass "non-zero exit: 7 attempts" || fail "non-zero exit: expected 7 attempts, got $CALLS"
+[ "$SLEEPS" = "5 10 20 40 60 60" ] && pass "non-zero exit: waits 5/10/20/40/60/60" || fail "backoff sleeps wrong: '$SLEEPS'"
+echo "$OUT" | grep -q "(attempt 1/7: exit code 1) - retrying in 5s" && pass "warning shows attempt n/7 and wait" || fail "warning format"
 
 # 2. timeout (124)
-reset; for i in 1 2 3; do echo 124 > "$SB/call$i.exit"; done
+reset; for i in 1 2 3 4 5 6 7; do echo 124 > "$SB/call$i.exit"; done
 run
 expect_failed_state "timeout"
 echo "$OUT" | grep -q 'timed out after 60s' && pass "timeout: reason names the timeout" || fail "timeout: reason missing"
 
 # 3. garbled stdout, exit 0
-reset; for i in 1 2 3; do echo "something went wrong" > "$SB/call$i.out"; done
+reset; for i in 1 2 3 4 5 6 7; do echo "something went wrong" > "$SB/call$i.out"; done
 run
 expect_failed_state "no valid exports"
-[ "$CALLS" -eq 3 ] && pass "no valid exports: retried to 3 attempts" || fail "no valid exports: attempts=$CALLS"
+[ "$CALLS" -eq 7 ] && pass "no valid exports: retried to 7 attempts" || fail "no valid exports: attempts=$CALLS"
 
 # 4. auth failure: hint printed, no retry
 reset; echo 1 > "$SB/call1.exit"; echo "Error: token expired" > "$SB/call1.err"
@@ -148,6 +159,49 @@ if [ "$CODE" -eq 0 ] && echo "$OUT" | grep -q REACHED_DOCROOT && echo "$OUT" | g
 else
   fail "transient then success (code=$CODE calls=$CALLS)"; echo "$OUT"
 fi
+
+# 6b. permanent signatures: one attempt, no wait, failed state
+for sig in "Authorization token expired" "Unauthorized" "HTTP 401" "Config store not found" "HTTP 404"; do
+  reset; echo 1 > "$SB/call1.exit"; echo "$sig" > "$SB/call1.err"
+  run
+  if [ "$CODE" -eq 42 ] && [ "$CALLS" -eq 1 ] && [ -z "$SLEEPS" ]; then
+    pass "permanent '$sig': one attempt, no wait, failed state"
+  else
+    fail "permanent '$sig' (code=$CODE calls=$CALLS sleeps='$SLEEPS')"
+  fi
+done
+
+# 6c. 5xx on three attempts, then recovers: app starts with config loaded
+reset; for i in 1 2 3; do echo 1 > "$SB/call$i.exit"; echo "HTTP 503 Service Unavailable" > "$SB/call$i.err"; done
+echo "export FOO=bar" > "$SB/call4.out"
+run
+if [ "$CODE" -eq 0 ] && echo "$OUT" | grep -q REACHED_DOCROOT && echo "$OUT" | grep -q 'FOO=bar' \
+   && [ "$CALLS" -eq 4 ] && [ "$SLEEPS" = "5 10 20" ]; then
+  pass "5xx then success on attempt 4: loaded, waits 5/10/20"
+else
+  fail "5xx recovery (code=$CODE calls=$CALLS sleeps='$SLEEPS')"; echo "$OUT"
+fi
+
+# 6d. slow attempts: the 240 s cap stops the loop before attempt 7
+cp "$SB/bin/osc" "$SB/bin/osc_fast"
+cat > "$SB/bin/osc" <<'EOF'
+#!/bin/bash
+n=$(cat "$SB/count" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$SB/count"
+echo $(( $(cat "$SB/clock") + 60 )) > "$SB/clock"
+echo "HTTP 503" >&2
+exit 1
+EOF
+reset
+run
+expect_failed_state "slow attempts"
+if [ "$CALLS" -eq 4 ] && [ "$SLEEPS" = "5 10 20" ]; then
+  pass "slow attempts: cap stops the loop (4 attempts)"
+else
+  fail "slow cap (calls=$CALLS sleeps='$SLEEPS')"
+fi
+[ "$ELAPSED" -lt 300 ] && pass "slow attempts: failed signal below 300 s ($ELAPSED s)" || fail "slow attempts took $ELAPSED s"
+cp "$SB/bin/osc_fast" "$SB/bin/osc"
 
 # 7. success
 reset; printf 'export FOO=bar\nexport BAZ=1\n' > "$SB/call1.out"
@@ -185,19 +239,19 @@ fi
 
 # 11. secrets from stdout never reach the log (fake canary values only)
 reset; echo "export DB_PASS='S3CR3T-canary'" > "$SB/call1.out"; echo 2 > "$SB/call1.exit"; echo boom > "$SB/call1.err"
-for i in 2 3; do cp "$SB/call1.out" "$SB/call$i.out"; cp "$SB/call1.exit" "$SB/call$i.exit"; cp "$SB/call1.err" "$SB/call$i.err"; done
+for i in 2 3 4 5 6 7; do cp "$SB/call1.out" "$SB/call$i.out"; cp "$SB/call1.exit" "$SB/call$i.exit"; cp "$SB/call1.err" "$SB/call$i.err"; done
 run
 expect_failed_state "stdout leak, non-zero exit"
 echo "$OUT" | grep -q 'exit code 2' && pass "non-zero exit: exit code printed" || fail "non-zero exit: exit code missing"
 echo "$OUT" | grep -q 'S3CR3T-canary' && fail "non-zero exit: canary leaked" || pass "non-zero exit: canary absent from log"
 
-reset; for i in 1 2 3; do echo "export MY-KEY='S3CR3T-canary'" > "$SB/call$i.out"; done
+reset; for i in 1 2 3 4 5 6 7; do echo "export MY-KEY='S3CR3T-canary'" > "$SB/call$i.out"; done
 run
 expect_failed_state "no valid export line"
 echo "$OUT" | grep -q 'MY-KEY' && echo "$OUT" | grep -q 'values not logged' && pass "no valid export: key name and 'values not logged' shown" || fail "no valid export: diagnostic missing"
 echo "$OUT" | grep -q 'S3CR3T-canary' && fail "no valid export: canary leaked" || pass "no valid export: canary absent from log"
 
-reset; for i in 1 2 3; do echo 124 > "$SB/call$i.exit"; echo "export T_X='S3CR3T-canary'" > "$SB/call$i.out"; done
+reset; for i in 1 2 3 4 5 6 7; do echo 124 > "$SB/call$i.exit"; echo "export T_X='S3CR3T-canary'" > "$SB/call$i.out"; done
 run
 expect_failed_state "timeout with partial stdout"
 echo "$OUT" | grep -q 'S3CR3T-canary' && fail "timeout: canary leaked" || pass "timeout: canary absent from log"
@@ -206,7 +260,7 @@ echo "$OUT" | grep -q 'S3CR3T-canary' && fail "timeout: canary leaked" || pass "
 JWT="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig_abc-123"
 GHP="ghp_abcdefghijklmnopqrstuvwxyz0123456789"
 reset; echo 1 > "$SB/call1.exit"; echo "fail OSCTOKENLITERAL9 $GHP $JWT ECONNRESET" > "$SB/call1.err"
-for i in 2 3; do cp "$SB/call1.exit" "$SB/call$i.exit"; cp "$SB/call1.err" "$SB/call$i.err"; done
+for i in 2 3 4 5 6 7; do cp "$SB/call1.exit" "$SB/call$i.exit"; cp "$SB/call1.err" "$SB/call$i.err"; done
 OSC_ACCESS_TOKEN="OSCTOKENLITERAL9" run
 expect_failed_state "stderr redaction"
 if echo "$OUT" | grep -q '\[REDACTED\]' && ! echo "$OUT" | grep -q 'OSCTOKENLITERAL9' \
@@ -217,10 +271,10 @@ else
 fi
 
 # 13. secret containing 'expired 401' on stdout does not change retry or hint
-reset; for i in 1 2 3; do echo 1 > "$SB/call$i.exit"; echo "export X='expired 401'" > "$SB/call$i.out"; echo ECONNRESET > "$SB/call$i.err"; done
+reset; for i in 1 2 3 4 5 6 7; do echo 1 > "$SB/call$i.exit"; echo "export X='expired 401'" > "$SB/call$i.out"; echo ECONNRESET > "$SB/call$i.err"; done
 run
 expect_failed_state "secret-dependent classifier"
-[ "$CALLS" -eq 3 ] && pass "stdout content does not stop retries" || fail "classifier attempts=$CALLS"
+[ "$CALLS" -eq 7 ] && pass "stdout content does not stop retries" || fail "classifier attempts=$CALLS"
 echo "$OUT" | grep -q "refresh-app-config" && fail "stdout content triggered token hint" || pass "stdout content does not trigger token hint"
 
 # 14. passing path: secret export still loaded, never logged
@@ -234,15 +288,15 @@ else
 fi
 
 # 15. CLI killed by SIGTERM at the timeout: timeout reason, same attempts, failed state
-reset; for i in 1 2 3; do echo 143 > "$SB/call$i.exit"; done
+reset; for i in 1 2 3 4 5 6 7; do echo 143 > "$SB/call$i.exit"; done
 run
 expect_failed_state "SIGTERM status 143"
-[ "$CALLS" -eq 3 ] && pass "SIGTERM 143: 3 attempts" || fail "SIGTERM 143: attempts=$CALLS"
+[ "$CALLS" -eq 7 ] && pass "SIGTERM 143: 7 attempts" || fail "SIGTERM 143: attempts=$CALLS"
 echo "$OUT" | grep -q 'timed out after 60s' && pass "SIGTERM 143: timeout reason" || fail "SIGTERM 143: reason missing"
-reset; for i in 1 2 3; do echo 1 > "$SB/call$i.exit"; echo "npm error signal SIGTERM" > "$SB/call$i.err"; done
+reset; for i in 1 2 3 4 5 6 7; do echo 1 > "$SB/call$i.exit"; echo "npm error signal SIGTERM" > "$SB/call$i.err"; done
 run
 expect_failed_state "npm SIGTERM message"
-[ "$CALLS" -eq 3 ] && pass "npm SIGTERM message: 3 attempts" || fail "npm SIGTERM message: attempts=$CALLS"
+[ "$CALLS" -eq 7 ] && pass "npm SIGTERM message: 7 attempts" || fail "npm SIGTERM message: attempts=$CALLS"
 echo "$OUT" | grep -q 'timed out after 60s' && pass "npm SIGTERM message: timeout reason" || fail "npm SIGTERM message: reason missing"
 
 # 10. entrypoint documents the set -e / command substitution trap
