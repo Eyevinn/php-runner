@@ -150,8 +150,14 @@ if [[ -n "$OSC_ACCESS_TOKEN" && -n "$CONFIG_SVC" ]]; then
   # nothing (exit 1). Every substitution below therefore has an explicit
   # `|| fallback` so the exit handling is actually reached instead of the
   # container dying silently (and the EXIT trap taking /healthz down with it).
-  config_max_attempts=3
+  # Bounded retry (Eyevinn/web-runner#85, decision A4): at most 7 attempts,
+  # waits 5 10 20 40 60 (the last repeats), 240 s wall-clock cap from the first
+  # attempt. Wall clock comes from `date +%s`, not $SECONDS.
+  config_waits=(5 10 20 40 60 60)
+  config_max_attempts=7
+  config_window_secs=240
   config_attempt=1
+  config_start=$(date +%s)
   config_failed=0
   config_fail_reason=""
   config_exit=0
@@ -197,9 +203,14 @@ if [[ -n "$OSC_ACCESS_TOKEN" && -n "$CONFIG_SVC" ]]; then
     if [ $config_attempt -ge $config_max_attempts ]; then
       break
     fi
-    echo "[CONFIG] WARNING: Failed to load config (attempt $config_attempt/$config_max_attempts: $config_fail_reason) - retrying in 3s" >&2
+    config_wait=${config_waits[$((config_attempt - 1))]}
+    config_elapsed=$(( $(date +%s) - config_start ))
+    if [ $((config_elapsed + config_wait)) -ge $config_window_secs ]; then
+      break
+    fi
+    echo "[CONFIG] WARNING: Failed to load config (attempt $config_attempt/$config_max_attempts: $config_fail_reason) - retrying in ${config_wait}s" >&2
     config_attempt=$((config_attempt + 1))
-    sleep 3
+    sleep "$config_wait"
   done
   rm -f "$config_out_file" "$config_err_file"
 
