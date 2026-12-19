@@ -1,6 +1,6 @@
 # php-runner
 
-A container runtime that enables deploying PHP applications as My Apps on [Eyevinn Open Source Cloud](https://www.osaas.io/).
+A container runtime that enables deploying PHP applications as My Apps on [Eyevinn Open Source Cloud](https://www.liivo.ai/).
 
 ## What it does
 
