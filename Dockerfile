@@ -76,6 +76,10 @@ RUN a2enmod rewrite \
   } > /etc/apache2/conf-available/osc-allow-override.conf \
   && a2enconf osc-allow-override
 
+# Deny .git/ and dotfiles (including the runner's .commit-info.json) over HTTP.
+COPY apache/osc-deny-hidden.conf /etc/apache2/conf-available/osc-deny-hidden.conf
+RUN a2enconf osc-deny-hidden
+
 # PHP error handling. The base image activates no php.ini, so PHP's compiled-in
 # defaults apply (display_errors=1, log_errors=0): startup warnings such as an
 # oversized POST body are printed into the response before any app code runs and
