@@ -107,23 +107,52 @@ if [[ -z "${OSC_ENV:-}" && -n "${OSC_MCP_URL:-}" ]]; then
   OSC_ENV=${_extracted:-prod}
 fi
 
+runner_refusal_cause=""
+# BEGIN runner-refresh
 # Exchange the runner refresh token for a fresh PAT (if applicable). Uses the
 # JSON-body form (matching web-runner), NOT the `Authorization: Bearer` or
 # `x-pat-jwt` header forms used by the other 4 runners — those are broken
 # against the live token-service endpoint.
 if [[ -n "${OSC_ACCESS_TOKEN:-}" && -n "${CONFIG_SVC:-}" ]]; then
-  if REFRESH_RESULT=$(curl -sf -X POST \
+  # No -f: a 401 body says why the credential was refused. A status of 400 or
+  # above still counts as a failed exchange.
+  refresh_exit=0
+  refresh_raw=$(curl -s -w '\n%{http_code}' -X POST \
     "https://token.svc.${OSC_ENV:-prod}.osaas.io/runner-token/refresh" \
     -H "Content-Type: application/json" \
-    -d "{\"token\":\"$OSC_ACCESS_TOKEN\"}" 2>/dev/null) && [ -n "$REFRESH_RESULT" ]; then
+    -d "{\"token\":\"$OSC_ACCESS_TOKEN\"}" 2>/dev/null) || refresh_exit=$?
+  refresh_http=$(printf '%s\n' "$refresh_raw" | tail -n 1)
+  REFRESH_RESULT=$(printf '%s\n' "$refresh_raw" | sed '$d')
+  if [ "$refresh_exit" -eq 0 ] && [[ "$refresh_http" =~ ^[123] ]] && [ -n "$REFRESH_RESULT" ]; then
     FRESH_PAT=$(echo "$REFRESH_RESULT" | jq -r '.token // empty')
     if [ -n "$FRESH_PAT" ]; then
       OSC_ACCESS_TOKEN="$FRESH_PAT"
       echo "[CONFIG] Refreshed access token via runner refresh token"
     fi
+  elif [ "$refresh_http" = "401" ]; then
+    refresh_code=$(printf '%s' "$REFRESH_RESULT" | jq -r '.code // empty' 2>/dev/null) || refresh_code=""
+    runner_refusal_cause=$(printf '%s' "$REFRESH_RESULT" | jq -r '.cause // empty' 2>/dev/null) || runner_refusal_cause=""
+    case "$refresh_code" in
+      refresh_token_expired|refresh_token_revoked)
+        if [ "$refresh_code" = "refresh_token_revoked" ]; then
+          echo "[CONFIG] ERROR: runner credential refused: it has been revoked." >&2
+        elif [ "$runner_refusal_cause" = "expired" ]; then
+          echo "[CONFIG] ERROR: runner credential refused: it has expired." >&2
+        elif [ "$runner_refusal_cause" = "invalid" ]; then
+          echo "[CONFIG] ERROR: runner credential refused: it failed verification." >&2
+        else
+          echo "[CONFIG] ERROR: runner credential refused." >&2
+        fi
+        if [ -n "${CONFIG_SVC:-}" ]; then
+          echo "[CONFIG] Action required: bind the same parameter store '$CONFIG_SVC' again with the 'update-my-app-config' MCP tool or PATCH /myapps/{appId}/config. A fine-grained access token cannot do this." >&2
+        fi
+        ;;
+    esac
   fi
+  unset refresh_raw REFRESH_RESULT
   # If refresh failed, OSC_ACCESS_TOKEN retains its original value (backward compat)
 fi
+# END runner-refresh
 
 # BEGIN config-load
 # redact_config_log <text>: mask known credential values and token shapes before
@@ -223,8 +252,12 @@ if [[ -n "$OSC_ACCESS_TOKEN" && -n "$CONFIG_SVC" ]]; then
       echo "[CONFIG] ERROR: $config_export_count export line(s) returned, names: ${config_export_names:-none} (values not logged)" >&2
     fi
     if echo "$config_err_output" | grep -qi "expired\|unauthorized\|401"; then
-      echo "[CONFIG] Action required: Your OSC_ACCESS_TOKEN may have expired." >&2
-      echo "[CONFIG] Use the 'refresh-app-config' MCP tool to issue a fresh token." >&2
+      if [ "${runner_refusal_cause:-}" = "invalid" ]; then
+        echo "[CONFIG] Action required: Your OSC_ACCESS_TOKEN was not accepted." >&2
+      else
+        echo "[CONFIG] Action required: Your OSC_ACCESS_TOKEN may have expired." >&2
+      fi
+      echo "[CONFIG] Action required: bind the same parameter store '$CONFIG_SVC' again with the 'update-my-app-config' MCP tool or PATCH /myapps/{appId}/config. A fine-grained access token cannot do this." >&2
     fi
     echo "[CONFIG] Not starting the application without its configuration." >&2
     # Enter the loading server's failed state (/healthz 500 build-failed, / 503)
